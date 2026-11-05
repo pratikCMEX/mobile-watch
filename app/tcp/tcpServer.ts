@@ -7621,13 +7621,13 @@ class TcpServer {
 
     // Update the voice message record with the device ACK status
     try {
-      const voiceMessage = await db.DeviceVoiceMessage.findOne({
-        where: {
-          device_id: packet.deviceId,
-          status: null,
-        },
-        order: [["createdAt", "DESC"]],
-      });
+      const device = await this.findDevice(packet.deviceId);
+      const voiceMessage =
+        device &&
+        (await db.DeviceVoiceMessage.findOne({
+          where: { device_id: device.id, status: null },
+          order: [["createdAt", "DESC"]],
+        }));
 
       if (voiceMessage) {
         await voiceMessage.update({
