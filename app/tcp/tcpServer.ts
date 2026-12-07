@@ -7523,9 +7523,9 @@ class TcpServer {
    *
    * Wire format:
    *   - Use "3G" prefix (same as other action commands).
-   *   - LEN is the byte length of "TK," plus the RAW (unescaped) AMR
-   *     data, padded to 4 hex chars. The escape bytes are NOT counted,
-   *     matching how the watch computes LEN on its own binary packets.
+   *   - LEN is the byte length of the content between the third and
+   *     fourth asterisks (i.e. everything from "TK," through to the
+   *     end of the escaped AMR data), padded to 4 hex chars.
    *   - The raw AMR bytes are escaped using the protocol escape codec
    *     before being placed on the wire (0x7D, 0x5B, 0x5D, 0x2C, 0x2A
    *     are escaped as 0x7D 0x01..0x05).
@@ -7581,15 +7581,12 @@ class TcpServer {
     const header = Buffer.from("TK,", "ascii");
     const content = Buffer.concat([header, escapedAmr]);
 
-    // LEN must be computed over the UNESCAPED content ("TK," + raw AMR),
-    // not the escaped on-wire bytes. This firmware counts length before
-    // escaping: its own binary packets (img/TK) arrive with more on-wire
-    // bytes than their declared LEN (see the extractPackets notes), and
-    // when we sent the escaped length the watch rejected every voice
-    // message immediately with [3G*<id>*0004*TK,0].
-    const length = (header.length + rawAmr.length)
-      .toString(16)
-      .padStart(4, "0");
+    // LEN is the byte length of the ESCAPED content ("TK," + escaped AMR),
+    // hex, 4 digits. Do NOT count raw bytes instead: that was tried on
+    // 2026-12-07 and the watch stopped replying entirely (it reads LEN
+    // bytes, misses the closing ']' and silently drops the packet). With
+    // the escaped length it at least parses the packet and replies TK,<n>.
+    const length = content.length.toString(16).padStart(4, "0");
 
     // Build the full packet: [3G*<id>*<LEN>*<content>]
     const prefix = Buffer.from(`[3G*${deviceId}*${length}*`, "ascii");
