@@ -35,10 +35,15 @@ const isAmrNarrowband = (buf: Buffer): boolean =>
  * callers should surface that as an error rather than send bad audio
  * to the device.
  */
-export async function ensureAmrNarrowband(filePath: string): Promise<Buffer> {
+export async function ensureAmrNarrowband(
+  filePath: string,
+  bitrate: "12200" | "7400" = "12200"
+): Promise<Buffer> {
   const original = fs.readFileSync(filePath);
 
-  if (isAmrNarrowband(original)) {
+  // A 7.4k copy is only made for the voice format trial; an upload
+  // that is already AMR-NB is still re-encoded for it.
+  if (isAmrNarrowband(original) && bitrate === "12200") {
     Logging.info(
       `[AudioConverter] "${path.basename(
         filePath
@@ -66,7 +71,8 @@ export async function ensureAmrNarrowband(filePath: string): Promise<Buffer> {
   // that case would make the output path equal the input path, and
   // ffmpeg refuses to edit a file in place ("Output same as Input").
   // Appending guarantees the output path can never collide.
-  const outputPath = `${filePath}.amr`;
+  const outputPath =
+    bitrate === "12200" ? `${filePath}.amr` : `${filePath}.${bitrate}.amr`;
 
   // AMR-NB mode: MR122 (12.2kbps), the mode Android MediaRecorder uses
   // for AMR_NB and the one the watch firmware accepts. Do NOT lower it:
@@ -88,7 +94,7 @@ export async function ensureAmrNarrowband(filePath: string): Promise<Buffer> {
         "-c:a",
         "libopencore_amrnb",
         "-b:a",
-        "12200",
+        bitrate,
         outputPath,
       ],
       { timeout: 30_000, maxBuffer: 8 * 1024 * 1024 },

@@ -402,22 +402,23 @@ const sendVoiceMessage = async function (
       );
     }
 
-    const commandSent = tcpServer.sendVoiceMessageCommand(
-      serial_number as string,
-      amrBuffer
-    );
-
-    if (!commandSent) {
-      return errorMessage(
-        res,
-        "device_is_offline_please_ensure_the_device_is_connected"
+    // Optional 7.4 kbps copy for the voice format trial. Not fatal.
+    let amr74: Buffer | undefined;
+    try {
+      amr74 = await ensureAmrNarrowband(voiceFile.path, "7400");
+    } catch (conversionError: any) {
+      Logging.warn(
+        `Voice message 7.4k AMR copy failed for device ${serial_number}; ` +
+          `trial will use 12.2k only: ${conversionError?.message || conversionError}`
       );
     }
 
-    // Store voice message record in DeviceVoiceMessages table
+    // Store the record first so the trial can set its final status
+    // ("1" = a format worked, "0" = every format failed).
+    let record: any = null;
     try {
       const voiceBuffer = fs.readFileSync(voiceFile.path);
-      await db.DeviceVoiceMessage.create({
+      record = await db.DeviceVoiceMessage.create({
         device_id: device.id,
         voice_data: voiceBuffer,
         voice_file_name: voiceFile.filename,
@@ -435,8 +436,24 @@ const sendVoiceMessage = async function (
       );
     }
 
+    const commandSent = tcpServer.sendVoiceMessageWithTrial(
+      serial_number as string,
+      { "12200": amrBuffer, "7400": amr74 },
+      record?.id
+    );
+
+    if (!commandSent) {
+      if (record) {
+        await record.destroy().catch(() => undefined);
+      }
+      return errorMessage(
+        res,
+        "device_is_offline_please_ensure_the_device_is_connected"
+      );
+    }
+
     Logging.info(
-      `Voice message (TK) sent to device ${serial_number} ` +
+      `Voice message (TK) trial started for device ${serial_number} ` +
         `(uploaded_as=${voiceFile.originalname}, sent_as=AMR, sent_size=${amrBuffer.length} bytes)`
     );
 
@@ -449,7 +466,7 @@ const sendVoiceMessage = async function (
       sent_file_size: amrBuffer.length,
       command_sent: true,
       command_message:
-        "TK command sent to device. The device will play the voice message.",
+        "TK command sent to device. The server tries each voice format until the watch accepts one.",
       note: "Device will reply with [3G*<id>*<LEN>*TK,1] (success) or [3G*<id>*<LEN>*TK,0] (failure).",
       timestamp: new Date().toISOString(),
     });

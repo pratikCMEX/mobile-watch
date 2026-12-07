@@ -287,6 +287,89 @@ function escape(buf: Buffer): Buffer {
 }
 
 // ─────────────────────────────────────────────────────────────
+// Voice message (TK) wire formats tried by the voice format trial
+// ─────────────────────────────────────────────────────────────
+
+interface VoiceVariant {
+  id: string;
+  description: string;
+  /** Which converted AMR file to use. */
+  bitrate: "12200" | "7400";
+  /** Keep the "#!AMR\n" file header in front of the frames. */
+  header: boolean;
+  /** Apply the protocol escape codec (0x7D 0x01..0x05) to the audio. */
+  escape: boolean;
+  /** LEN counts the escaped on-wire bytes, or the raw audio bytes. */
+  lenMode: "escaped" | "raw";
+  /** Write LEN hex digits in upper case. */
+  lenUpper: boolean;
+  /** Send "\n" after the closing "]". */
+  newline: boolean;
+}
+
+// Ordered from most to least likely. Each one differs from the
+// first by as few details as possible.
+const VOICE_VARIANTS: VoiceVariant[] = [
+  { id: "A", description: "12.2k, header, escaped, LEN escaped, newline", bitrate: "12200", header: true, escape: true, lenMode: "escaped", lenUpper: false, newline: true },
+  { id: "B", description: "12.2k, NO header, escaped, LEN escaped, newline", bitrate: "12200", header: false, escape: true, lenMode: "escaped", lenUpper: false, newline: true },
+  { id: "C", description: "12.2k, header, escaped, LEN escaped, NO newline", bitrate: "12200", header: true, escape: true, lenMode: "escaped", lenUpper: false, newline: false },
+  { id: "D", description: "12.2k, NO header, escaped, LEN escaped, NO newline", bitrate: "12200", header: false, escape: true, lenMode: "escaped", lenUpper: false, newline: false },
+  { id: "E", description: "12.2k, header, escaped, LEN escaped UPPERCASE, newline", bitrate: "12200", header: true, escape: true, lenMode: "escaped", lenUpper: true, newline: true },
+  { id: "F", description: "12.2k, header, NOT escaped, LEN raw, newline", bitrate: "12200", header: true, escape: false, lenMode: "raw", lenUpper: false, newline: true },
+  { id: "G", description: "12.2k, NO header, NOT escaped, LEN raw, newline", bitrate: "12200", header: false, escape: false, lenMode: "raw", lenUpper: false, newline: true },
+  { id: "H", description: "12.2k, header, escaped, LEN raw, newline", bitrate: "12200", header: true, escape: true, lenMode: "raw", lenUpper: false, newline: true },
+  { id: "I", description: "12.2k, NO header, escaped, LEN raw, newline", bitrate: "12200", header: false, escape: true, lenMode: "raw", lenUpper: false, newline: true },
+  { id: "J", description: "7.4k, header, escaped, LEN escaped, newline", bitrate: "7400", header: true, escape: true, lenMode: "escaped", lenUpper: false, newline: true },
+  { id: "K", description: "7.4k, NO header, escaped, LEN escaped, newline", bitrate: "7400", header: false, escape: true, lenMode: "escaped", lenUpper: false, newline: true },
+  { id: "L", description: "7.4k, header, NOT escaped, LEN raw, newline", bitrate: "7400", header: true, escape: false, lenMode: "raw", lenUpper: false, newline: true },
+];
+
+/** How long to wait for the watch's TK,<status> reply per attempt. */
+const VOICE_ACK_TIMEOUT_MS = 10_000;
+
+/** Pause between attempts so the watch can settle. */
+const VOICE_ATTEMPT_GAP_MS = 3_000;
+
+/** Where the winning format is remembered (not served over HTTP). */
+const VOICE_VARIANT_FILE = path.resolve(
+  __dirname,
+  "..",
+  "..",
+  "logs",
+  "voice_variant.json"
+);
+
+const AMR_FILE_HEADER = Buffer.from("#!AMR\n", "ascii");
+
+/** Build the [3G*<id>*<LEN>*TK,<audio>] packet for one format. */
+function buildVoicePacket(
+  deviceId: string,
+  amr: Buffer,
+  v: VoiceVariant
+): { packet: Buffer; length: string } {
+  const hasHeader =
+    amr.length >= AMR_FILE_HEADER.length &&
+    amr.subarray(0, AMR_FILE_HEADER.length).equals(AMR_FILE_HEADER);
+  let audio = amr;
+  if (!v.header && hasHeader) audio = amr.subarray(AMR_FILE_HEADER.length);
+  if (v.header && !hasHeader) audio = Buffer.concat([AMR_FILE_HEADER, amr]);
+
+  const body = v.escape ? escape(audio) : audio;
+  const head = Buffer.from("TK,", "ascii");
+  const lenValue = head.length + (v.lenMode === "raw" ? audio.length : body.length);
+  let length = lenValue.toString(16).padStart(4, "0");
+  if (v.lenUpper) length = length.toUpperCase();
+
+  const packet = Buffer.concat([
+    Buffer.from(`[3G*${deviceId}*${length}*`, "ascii"),
+    head,
+    body,
+    Buffer.from("]", "ascii"),
+  ]);
+  return { packet, length };
+}
+
+// ─────────────────────────────────────────────────────────────
 // Types
 // ─────────────────────────────────────────────────────────────
 
@@ -357,6 +440,12 @@ interface DeviceRequestEntry {
 }
 
 class TcpServer {
+  /** Pending TK reply listeners for the voice format trial, by device. */
+  private voiceAckWaiters = new Map<string, (status: string) => void>();
+
+  /** Running voice trial per device, so trials never overlap. */
+  private voiceTrialChains = new Map<string, Promise<void>>();
+
   private readonly server: net.Server;
 
   /**
@@ -965,6 +1054,11 @@ class TcpServer {
         this.handleHeartbeat(client, parsed).catch((error: Error) =>
           Logging.error(`handleHeartbeat error: ${error.message}`)
         );
+        break;
+
+      case "TKQ":
+      case "TKQ2":
+        this.handleVoiceQuery(client, parsed);
         break;
 
       case "UD":
@@ -3778,6 +3872,37 @@ class TcpServer {
           `serial_number=${deviceId}`
       );
     }
+  }
+
+  // ───────────────────────────────────────────────────────────
+  // TKQ / TKQ2 (voice query) from device
+  // ───────────────────────────────────────────────────────────
+
+  /**
+   * The watch sends TKQ (and on some firmware TKQ2) after it connects,
+   * asking the platform about voice messages. It expects the same
+   * command echoed back:
+   *
+   *   Device: [3G*<id>*0003*TKQ]
+   *   Server: [3G*<id>*0003*TKQ]
+   *
+   * Without this reply the watch rejects every server-sent voice
+   * message (TK) with [3G*<id>*0004*TK,0]. Traccar's watch protocol
+   * decoder answers TKQ/TKQ2 the same way.
+   */
+  private handleVoiceQuery(client: TcpClient, packet: ParsedPacket): void {
+    const reply = `[3G*${packet.deviceId}*${packet.command.length
+      .toString(16)
+      .padStart(4, "0")}*${packet.command}]`;
+    this.send(client, reply);
+    Logging.info(
+      `${packet.command} (voice query) from device ${packet.deviceId} answered: ${reply}`
+    );
+    this.markDeviceOnline(packet.deviceId).catch((error: Error) =>
+      Logging.error(
+        `Failed to mark device ${packet.deviceId} online from ${packet.command}: ${error.message}`
+      )
+    );
   }
 
   // ───────────────────────────────────────────────────────────
@@ -7537,8 +7662,40 @@ class TcpServer {
    *          not connected or the input was rejected.
    */
   public sendVoiceMessageCommand(deviceId: string, amrBuffer: Buffer): boolean {
-    const client = this.devices.get(deviceId);
+    return this.sendVoiceMessageWithTrial(deviceId, { "12200": amrBuffer });
+  }
 
+  // ───────────────────────────────────────────────────────────
+  // Voice message (TK) format trial
+  // ───────────────────────────────────────────────────────────
+  //
+  // The watch rejects our TK packets with [3G*<id>*0004*TK,0] and the
+  // exact wire format this firmware wants is not documented. Instead of
+  // changing one detail per deploy, every voice message is sent in each
+  // candidate format, one at a time, waiting for the watch's TK reply
+  // between attempts. The first format the watch answers with TK,1 wins:
+  // it is saved to logs/voice_variant.json and tried FIRST from then on
+  // (the others are still tried if it ever stops working).
+  //
+  // Every attempt is logged with the prefix [VOICE-TRIAL] so the result
+  // can be read straight from app.log.
+
+  /**
+   * Start sending a voice message using the format trial. Returns false
+   * only if the device is offline or the audio is unusable; the trial
+   * itself runs in the background (it can take a couple of minutes).
+   *
+   * @param amrByBitrate  AMR-NB files ("#!AMR\n" header included) keyed
+   *                      by bitrate. "12200" is required, "7400" optional.
+   * @param recordId      DeviceVoiceMessages row to update with the
+   *                      final status ("1" success, "0" all failed).
+   */
+  public sendVoiceMessageWithTrial(
+    deviceId: string,
+    amrByBitrate: { [bitrate: string]: Buffer | undefined },
+    recordId?: string | number
+  ): boolean {
+    const client = this.devices.get(deviceId);
     if (!client) {
       Logging.error(
         `Device ${deviceId} is not connected. Cannot send TK (voice) command.`
@@ -7546,60 +7703,178 @@ class TcpServer {
       return false;
     }
 
-    if (!Buffer.isBuffer(amrBuffer) || amrBuffer.length === 0) {
+    const main = amrByBitrate["12200"];
+    if (!Buffer.isBuffer(main) || main.length === 0) {
       Logging.error(
         `Refusing to send TK with empty AMR buffer to device ${deviceId}.`
       );
       return false;
     }
 
-    // NOTE: unlike the TAKEPILLS reminder-voice path below, TK does
-    // NOT strip the "#!AMR\n" file header — send the buffer exactly
-    // as given (matching the original, confirmed-working behavior
-    // for genuine AMR uploads from before AudioConverter existed).
-    // An earlier version of this code stripped it here defensively,
-    // which silently broke previously-working Android voice messages
-    // that the firmware apparently expects to include the header.
-    const rawAmr = amrBuffer;
-
-    // Validate max duration: AMR is typically 8kHz or 16kHz, ~12.2 kbps
-    // 15 seconds ≈ 23 KB at 12.2 kbps. We allow up to 64 KB as a safe
-    // upper bound to avoid flooding the TCP socket.
     const MAX_AMR_BYTES = 64 * 1024;
-    if (rawAmr.length > MAX_AMR_BYTES) {
+    if (main.length > MAX_AMR_BYTES) {
       Logging.error(
-        `Refusing to send TK to device ${deviceId}: AMR data is ${rawAmr.length} bytes, max ${MAX_AMR_BYTES} allowed (≈15 seconds).`
+        `Refusing to send TK to device ${deviceId}: AMR data is ${main.length} bytes, max ${MAX_AMR_BYTES} allowed (≈15 seconds).`
       );
       return false;
     }
 
-    // Escape the raw AMR bytes so special protocol bytes can travel
-    // through the [ … ] delimited packet format.
-    const escapedAmr = escape(rawAmr);
+    // One trial per device at a time: a new message waits for the
+    // previous trial to finish so TK replies are never mixed up.
+    const previous = this.voiceTrialChains.get(deviceId) || Promise.resolve();
+    const run = previous
+      .catch(() => undefined)
+      .then(() => this.runVoiceTrial(deviceId, amrByBitrate, recordId))
+      .catch((error: Error) =>
+        Logging.error(`[VOICE-TRIAL] ${deviceId} crashed: ${error.message}`)
+      );
+    this.voiceTrialChains.set(deviceId, run);
+    void run.then(() => {
+      if (this.voiceTrialChains.get(deviceId) === run) {
+        this.voiceTrialChains.delete(deviceId);
+      }
+    });
+    return true;
+  }
 
-    // Build the content: "TK," + escaped AMR data
-    const header = Buffer.from("TK,", "ascii");
-    const content = Buffer.concat([header, escapedAmr]);
-
-    // LEN is the byte length of the ESCAPED content ("TK," + escaped AMR),
-    // hex, 4 digits. Do NOT count raw bytes instead: that was tried on
-    // 2026-12-07 and the watch stopped replying entirely (it reads LEN
-    // bytes, misses the closing ']' and silently drops the packet). With
-    // the escaped length it at least parses the packet and replies TK,<n>.
-    const length = content.length.toString(16).padStart(4, "0");
-
-    // Build the full packet: [3G*<id>*<LEN>*<content>]
-    const prefix = Buffer.from(`[3G*${deviceId}*${length}*`, "ascii");
-    const suffix = Buffer.from("]", "ascii");
-    const packet = Buffer.concat([prefix, content, suffix]);
+  private async runVoiceTrial(
+    deviceId: string,
+    amrByBitrate: { [bitrate: string]: Buffer | undefined },
+    recordId?: string | number
+  ): Promise<void> {
+    const saved = this.loadVoiceVariant(deviceId);
+    const order = [...VOICE_VARIANTS].sort((a, b) =>
+      a.id === saved ? -1 : b.id === saved ? 1 : 0
+    );
+    const usable = order.filter((v) => !!amrByBitrate[v.bitrate]);
 
     Logging.info(
-      `Sending voice message (TK) to device ${deviceId} ` +
-        `(raw=${rawAmr.length}B, escaped=${escapedAmr.length}B, total=${packet.length}B, LEN=0x${length})`
+      `[VOICE-TRIAL] ${deviceId} start: ${usable.length} format(s) to try` +
+        (saved ? `, saved winner "${saved}" first` : ", no saved winner yet")
     );
 
-    this.send(client, packet);
-    return true;
+    let attempt = 0;
+    for (const variant of usable) {
+      attempt++;
+      const client = this.devices.get(deviceId);
+      if (!client || client.socket.destroyed) {
+        Logging.error(
+          `[VOICE-TRIAL] ${deviceId} device disconnected before attempt ${attempt}/${usable.length}; stopping.`
+        );
+        break;
+      }
+
+      const amr = amrByBitrate[variant.bitrate] as Buffer;
+      const { packet, length } = buildVoicePacket(deviceId, amr, variant);
+
+      Logging.info(
+        `[VOICE-TRIAL] ${deviceId} attempt ${attempt}/${usable.length} ` +
+          `format "${variant.id}" (${variant.description}) ` +
+          `LEN=${length} total=${packet.length}B`
+      );
+
+      const ack = this.waitForVoiceAck(deviceId, VOICE_ACK_TIMEOUT_MS);
+      client.socket.write(
+        variant.newline ? Buffer.concat([packet, Buffer.from("\n")]) : packet
+      );
+      const status = await ack;
+
+      if (status === "1") {
+        Logging.info(
+          `[VOICE-TRIAL] ${deviceId} SUCCESS with format "${variant.id}" ` +
+            `(${variant.description}) on attempt ${attempt}. Saved as the default.`
+        );
+        this.saveVoiceVariant(deviceId, variant.id);
+        await this.setVoiceRecordStatus(deviceId, recordId, "1");
+        return;
+      }
+
+      Logging.info(
+        `[VOICE-TRIAL] ${deviceId} format "${variant.id}" failed: ` +
+          (status === null
+            ? `no TK reply within ${VOICE_ACK_TIMEOUT_MS / 1000}s ` +
+              `(if the watch played a message at this time, this is the format)`
+            : `watch replied TK,${status}`)
+      );
+
+      await new Promise((r) => setTimeout(r, VOICE_ATTEMPT_GAP_MS));
+    }
+
+    Logging.error(
+      `[VOICE-TRIAL] ${deviceId} ALL FORMATS FAILED for this voice message.`
+    );
+    await this.setVoiceRecordStatus(deviceId, recordId, "0");
+  }
+
+  private waitForVoiceAck(
+    deviceId: string,
+    timeoutMs: number
+  ): Promise<string | null> {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (this.voiceAckWaiters.get(deviceId) === done) {
+          this.voiceAckWaiters.delete(deviceId);
+        }
+        resolve(null);
+      }, timeoutMs);
+      const done = (status: string) => {
+        clearTimeout(timer);
+        resolve(status);
+      };
+      this.voiceAckWaiters.set(deviceId, done);
+    });
+  }
+
+  private async setVoiceRecordStatus(
+    deviceId: string,
+    recordId: string | number | undefined,
+    status: string
+  ): Promise<void> {
+    if (recordId === undefined || recordId === null) return;
+    try {
+      await db.DeviceVoiceMessage.update(
+        { status, updatedAt: new Date() },
+        { where: { id: recordId } }
+      );
+      Logging.info(
+        `Updated DeviceVoiceMessages record ${recordId} for device ${deviceId}: status=${status}`
+      );
+    } catch (dbErr: any) {
+      Logging.error(
+        `Failed to update voice message record ${recordId} for device ${deviceId}: ${
+          dbErr?.message || dbErr
+        }`
+      );
+    }
+  }
+
+  private loadVoiceVariant(deviceId: string): string | undefined {
+    try {
+      const data = JSON.parse(fs.readFileSync(VOICE_VARIANT_FILE, "utf8"));
+      const id = data?.[deviceId] || data?.default;
+      return VOICE_VARIANTS.some((v) => v.id === id) ? id : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private saveVoiceVariant(deviceId: string, variantId: string): void {
+    try {
+      let data: any = {};
+      try {
+        data = JSON.parse(fs.readFileSync(VOICE_VARIANT_FILE, "utf8")) || {};
+      } catch {
+        data = {};
+      }
+      data[deviceId] = variantId;
+      data.default = variantId;
+      ensureDir(path.dirname(VOICE_VARIANT_FILE));
+      fs.writeFileSync(VOICE_VARIANT_FILE, JSON.stringify(data, null, 2));
+    } catch (error: any) {
+      Logging.error(
+        `[VOICE-TRIAL] could not save winning format: ${error?.message || error}`
+      );
+    }
   }
 
   /**
@@ -7622,6 +7897,20 @@ class TcpServer {
         status || "(ack)"
       }" (${ok ? "OK - received" : "FAILED"})`
     );
+
+    // A voice format trial is waiting for this reply: hand it over and
+    // let the trial update the DB record when it finishes.
+    const waiter = this.voiceAckWaiters.get(packet.deviceId);
+    if (waiter) {
+      this.voiceAckWaiters.delete(packet.deviceId);
+      waiter(status);
+      this.markDeviceOnline(packet.deviceId).catch((error: Error) =>
+        Logging.error(
+          `Failed to mark device ${packet.deviceId} online from TK: ${error.message}`
+        )
+      );
+      return;
+    }
 
     // Update the voice message record with the device ACK status
     try {
