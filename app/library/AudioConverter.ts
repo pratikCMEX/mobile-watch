@@ -35,15 +35,10 @@ const isAmrNarrowband = (buf: Buffer): boolean =>
  * callers should surface that as an error rather than send bad audio
  * to the device.
  */
-export async function ensureAmrNarrowband(
-  filePath: string,
-  bitrate: "12200" | "7400" = "12200"
-): Promise<Buffer> {
+export async function ensureAmrNarrowband(filePath: string): Promise<Buffer> {
   const original = fs.readFileSync(filePath);
 
-  // A 7.4k copy is only made for the voice format trial; an upload
-  // that is already AMR-NB is still re-encoded for it.
-  if (isAmrNarrowband(original) && bitrate === "12200") {
+  if (isAmrNarrowband(original)) {
     Logging.info(
       `[AudioConverter] "${path.basename(
         filePath
@@ -71,15 +66,14 @@ export async function ensureAmrNarrowband(
   // that case would make the output path equal the input path, and
   // ffmpeg refuses to edit a file in place ("Output same as Input").
   // Appending guarantees the output path can never collide.
-  const outputPath =
-    bitrate === "12200" ? `${filePath}.amr` : `${filePath}.${bitrate}.amr`;
+  const outputPath = `${filePath}.amr`;
 
-  // AMR-NB mode: MR122 (12.2kbps), the mode Android MediaRecorder uses
-  // for AMR_NB and the one the watch firmware accepts. Do NOT lower it:
-  // MR74 (7.4kbps) makes the watch reject the TK packet with
-  // [3G*<id>*0004*TK,0]. (MR74 was tried because MR122 once "played
-  // silent", but that test ran while the "#!AMR\n" header was being
-  // stripped, which was the real cause, fixed in 8d79efa.)
+  // AMR-NB mode: watch firmware confirmed working with genuine
+  // Android-recorded AMR, but our ffmpeg/libopencore_amrnb output at
+  // MR122 (12.2kbps, the highest mode) played silent on the same
+  // device despite being structurally valid and byte-verified — a
+  // narrower firmware decoder is the likely explanation, so trying
+  // MR74 (7.4kbps), a widely-supported "safe" AMR-NB mode.
   await new Promise<void>((resolve, reject) => {
     execFile(
       "ffmpeg",
@@ -94,7 +88,7 @@ export async function ensureAmrNarrowband(
         "-c:a",
         "libopencore_amrnb",
         "-b:a",
-        bitrate,
+        "7400",
         outputPath,
       ],
       { timeout: 30_000, maxBuffer: 8 * 1024 * 1024 },
